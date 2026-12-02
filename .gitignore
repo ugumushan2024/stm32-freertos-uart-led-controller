@@ -1,0 +1,10 @@
+# STM32CubeIDE derleme çıktıları
+firmware/Debug/
+firmware/Release/
+*.launch
+
+# Python geçici dosyaları
+__pycache__/
+*.pyc
+.venv/
+venv/
