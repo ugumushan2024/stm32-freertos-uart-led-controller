@@ -2,6 +2,7 @@
 #define PROTOCOL_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 /* --- Paket Senkronizasyon (Header / SOF) Baytları --- */
 #define PROTO_SOF1                 0xAAU
@@ -26,5 +27,23 @@ typedef struct __attribute__((packed))
 
 /* Derleme zamanında paket boyutunun tam 16 byte olduğunu garantiye al */
 _Static_assert(sizeof(LedCmdPacket_t) == PROTO_PACKET_SIZE, "LedCmdPacket_t 16 byte olmalidir!");
+
+/* --- Paket Ayrıştırıcı (State Machine) Yapıları --- */
+typedef enum
+{
+    PARSE_WAIT_SOF1 = 0,
+    PARSE_WAIT_SOF2,
+    PARSE_COLLECT_PAYLOAD
+} ProtocolParseState_t;
+
+typedef struct
+{
+    ProtocolParseState_t state;
+    uint8_t buffer[PROTO_PACKET_SIZE];
+    uint8_t index;
+} ProtocolParser_t;
+
+void Protocol_Init(ProtocolParser_t *parser);
+bool Protocol_FeedByte(ProtocolParser_t *parser, uint8_t byte, LedCmdPacket_t *out_packet);
 
 #endif /* PROTOCOL_H */
