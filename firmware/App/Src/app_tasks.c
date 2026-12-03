@@ -52,10 +52,14 @@ static osMessageQueueId_t s_uartRxQueueHandle;
 static uint8_t s_uartRxByte = 0U;
 
 /* Dogrulama ve teshis sayaclari (Live Expressions ile izlenebilir) */
-static volatile uint32_t s_rxFrameCount     = 0U;
-static volatile uint32_t s_crcValidCount    = 0U;
-static volatile uint32_t s_crcErrorCount    = 0U;
-static volatile uint32_t s_rxQueueDropCount = 0U;
+static volatile uint32_t s_rxFrameCount          = 0U;
+static volatile uint32_t s_crcValidCount         = 0U;
+static volatile uint32_t s_crcErrorCount         = 0U;
+static volatile uint32_t s_rxQueueDropCount      = 0U;
+static volatile uint32_t s_uartTimeoutCount      = 0U;
+
+/* Lock-free task canlilik zaman damgasi (Single-Writer: UartRx, Single-Reader: PwmControl) */
+static volatile uint32_t s_uartTaskLastAliveTick = 0U;
 
 static void StartPwmControlTask(void *argument)
 {
@@ -67,28 +71,43 @@ static void StartPwmControlTask(void *argument)
 
     for (;;)
     {
-        uint16_t fl = 0U;
-        uint16_t fr = 0U;
-        uint16_t rl = 0U;
-        uint16_t rr = 0U;
+        LedSharedState_t localState = {0};
+        uint32_t now = osKernelGetTickCount();
 
-        /* Kritik bolgeyi minimumda tut: kopyala ve kilidi hemen birak */
+        /* 1. Kritik bolgeyi minimumda tut: kopyala, timeout varsa bayragi sifirla, kilidi birak */
         if (osMutexAcquire(s_ledStateMutexHandle, osWaitForever) == osOK)
         {
-            fl = s_ledState.fl;
-            fr = s_ledState.fr;
-            rl = s_ledState.rl;
-            rr = s_ledState.rr;
+            localState = s_ledState;
+
+            /* Unsigned wrap-around guvenli 500 ms timeout + 49.7 gun sessizlik korumasi */
+            if (localState.hasValidPacket && ((now - localState.lastValidTick) >= APP_UART_TIMEOUT_MS))
+            {
+                s_ledState.hasValidPacket = false;
+                localState.hasValidPacket = false;
+                s_uartTimeoutCount++;
+            }
 
             (void)osMutexRelease(s_ledStateMutexHandle);
         }
 
-        /* Donanim guncellemesini mutex disinda yap */
-        LedPwm_SetAll(fl, fr, rl, rr);
+        /* 2. Donanim guncellemesini mutex disinda yap */
+        if (localState.hasValidPacket)
+        {
+            LedPwm_SetAll(localState.fl, localState.fr, localState.rl, localState.rr);
+        }
+        else
+        {
+            LedPwm_SafeStop();
+        }
 
-        /* Watchdog'u (~2s) her 20 ms'de bir besle */
-        (void)HAL_IWDG_Refresh(&hiwdg);
+        /* 3. Lock-free Task Liveness kontrolu: UartRxTask canliysa IWDG (~2s) besle */
+        uint32_t uartAliveTick = s_uartTaskLastAliveTick;
+        if ((now - uartAliveTick) < APP_UART_TASK_LIVENESS_MS)
+        {
+            (void)HAL_IWDG_Refresh(&hiwdg);
+        }
 
+        /* 4. Sabit 20 ms periyot (50 Hz) */
         tick += APP_PWM_TASK_PERIOD_MS;
         (void)osDelayUntil(tick);
     }
@@ -106,8 +125,11 @@ static void StartUartRxTask(void *argument)
 
     for (;;)
     {
-        /* Kuyrukta veri yoksa bloklan ve CPU'yu mesgul etme */
-        if (osMessageQueueGet(s_uartRxQueueHandle, &rxByte, NULL, osWaitForever) == osOK)
+        /* Lock-free canlilik bildirimi */
+        s_uartTaskLastAliveTick = osKernelGetTickCount();
+
+        /* Kuyrukta veri yoksa sonlu sure bloklan; timeout'ta uyanip canliligi tazele */
+        if (osMessageQueueGet(s_uartRxQueueHandle, &rxByte, NULL, APP_UART_RX_QUEUE_TIMEOUT_MS) == osOK)
         {
             if (Protocol_FeedByte(&parser, rxByte, &rxPacket))
             {
@@ -156,6 +178,7 @@ void App_RtosInit(void)
     s_ledState.rr             = 0U;
     s_ledState.lastValidTick  = osKernelGetTickCount();
     s_ledState.hasValidPacket = false;
+    s_uartTaskLastAliveTick   = osKernelGetTickCount();
 
     /* 2. Mutex ve UART RX kuyrugunu task'lardan ONCE olustur */
     s_ledStateMutexHandle = osMutexNew(&s_ledStateMutexAttr);
